@@ -1,0 +1,37 @@
+<div class="log-viewer" id="logViewer">
+    <div style="color: #666;">Loading logs...</div>
+</div>
+
+<script>
+async function loadLogs(logType = 'event_log') {
+    try {
+        const response = await fetch(`/admin/api/logs?log_type=${logType}`, {
+            credentials: 'include'
+        });
+        const data = await response.json();
+        const viewer = document.getElementById('logViewer');
+
+        if (data.logs && data.logs.length) {
+            viewer.innerHTML = data.logs.slice(-50).reverse().map(e => `
+                <div class="log-entry">
+                    <span class="log-time">${new Date(e.timestamp).toLocaleTimeString()}</span>
+                    <span class="log-type">[${e.event_type}]</span>
+                    ${JSON.stringify(e.payload)}
+                </div>
+            `).join('');
+        } else {
+            viewer.innerHTML = '<div style="color: #666;">No logs yet</div>';
+        }
+    } catch (e) {
+        document.getElementById('logViewer').innerHTML =
+            '<div style="color: #ff4757;">Error loading logs</div>';
+    }
+}
+
+function exportLogs(logType = 'event_log') {
+    window.location.href = `/admin/api/logs?log_type=${logType}&export=1`;
+}
+
+loadLogs();
+setInterval(() => loadLogs(), 5000);
+</script>

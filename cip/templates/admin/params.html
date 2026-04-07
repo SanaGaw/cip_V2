@@ -1,0 +1,45 @@
+<div id="paramsList">
+    <div style="color: #666;">Loading parameters...</div>
+</div>
+
+<script>
+async function loadParams() {
+    try {
+        const response = await fetch('/admin/api/params', {
+            credentials: 'include'
+        });
+        const data = await response.json();
+        const container = document.getElementById('paramsList');
+
+        container.innerHTML = Object.entries(data).map(([key, value]) => `
+            <div class="param-row">
+                <span class="param-name">${key}</span>
+                <input type="number"
+                       step="${Number.isInteger(value) ? 1 : 0.1}"
+                       value="${value}"
+                       onchange="updateParam('${key}', this.value)"
+                       style="background: #0f0f23; color: #eee; border: 1px solid #333; padding: 4px 8px; border-radius: 4px; width: 80px;">
+            </div>
+        `).join('');
+    } catch (e) {
+        document.getElementById('paramsList').innerHTML =
+            '<div style="color: #ff4757;">Error loading parameters</div>';
+    }
+}
+
+async function updateParam(key, value) {
+    try {
+        const numValue = parseFloat(value);
+        await fetch('/admin/api/params', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ key, value: numValue }),
+            credentials: 'include'
+        });
+    } catch (e) {
+        console.error('Failed to update param:', e);
+    }
+}
+
+loadParams();
+</script>
