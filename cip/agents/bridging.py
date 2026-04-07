@@ -1,96 +1,121 @@
 import logging
 import math
 from typing import Dict, Any, List, Optional
+from cip.config import settings
 
 logger = logging.getLogger(__name__)
 
+DECAY_HALF_LIFE = 10
 
-def detect_stance(text: str) -> str:
-    text_lower = text.lower()
-
-    positive_words = ["agree", "yes", "good", "great", "like", "love", "support", "interesting"]
-    negative_words = ["disagree", "no", "bad", "wrong", "hate", "but", "however", "challenge"]
-
-    pos_count = sum(1 for w in positive_words if w in text_lower)
-    neg_count = sum(1 for w in negative_words if w in text_lower)
-
-    if neg_count > pos_count:
-        return "opposing"
-    elif pos_count > neg_count:
-        return "supporting"
-    return "neutral"
+_embedder = None
 
 
-def compute_stance_decay(stance_history: List[Dict[str, Any]], half_life: int = 10) -> float:
-    if not stance_history:
-        return 0.0
-
-    current_time = len(stance_history)
-    total_weight = 0.0
-
-    for i, stance in enumerate(stance_history):
-        age = current_time - i
-        weight = math.pow(0.5, age / half_life)
-        direction = 1 if stance.get("stance") == "supporting" else -1 if stance.get("stance") == "opposing" else 0
-        total_weight += direction * weight
-
-    return total_weight
+def _get_embedder():
+    global _embedder
+    if _embedder is None:
+        try:
+            from sentence_transformers import SentenceTransformer
+            _embedder = SentenceTransformer("all-MiniLM-L6-v2")
+            logger.info("Sentence transformer loaded for Bridging Engine")
+        except Exception as e:
+            logger.warning(f"sentence-transformers not available: {e}")
+            _embedder = None
+    return _embedder
 
 
-def determine_framing_mode(
-    source_stance: str,
-    target_stance: str,
-    orchestrator_hint: Optional[str] = None
-) -> str:
-    if orchestrator_hint == "EXTEND":
-        return "EXTEND"
-    elif orchestrator_hint == "CHALLENGE":
-        return "CHALLENGE"
-    elif orchestrator_hint == "PROBE":
-        return "PROBE"
+def compute_bridge(
+    new_idea: str,
+    user_profile: Dict[str, Any],
+    orchestrator_hint: Optional[str] = None,
+    current_turn: int = 0
+) -> Dict[str, Any]:
+    user_ideas = user_profile.get("ideas", [])
+    stance_history = user_profile.get("stance_history", [])
 
-    if source_stance == target_stance:
-        return "EXTEND"
-    elif source_stance == "opposing" or target_stance == "opposing":
-        return "CHALLENGE"
-    return "PROBE"
+    if not user_ideas:
+        return {
+            "mode": "PROBE",
+            "idea": new_idea,
+            "connection": "",
+            "similarity_score": 0.0,
+            "stance_signal": "none"
+        }
 
+    embedder = _get_embedder()
+    if embedder is not None:
+        try:
+            import numpy as np
+            from sklearn.metrics.pairwise import cosine_similarity
+            idea_vec = embedder.encode([new_idea])
+            user_vecs = embedder.encode(user_ideas)
+            sims = cosine_similarity(idea_vec, user_vecs)[0]
+            max_sim = float(np.max(sims))
+            best_idea = user_ideas[int(np.argmax(sims))]
+        except Exception as e:
+            logger.warning(f"Embedding similarity failed: {e}")
+            max_sim = 0.5
+            best_idea = user_ideas[-1]
+    else:
+        max_sim = 0.5
+        best_idea = user_ideas[-1]
 
-def format_bridged_message(idea: str, mode: str, source_user: str) -> str:
-    if mode == "EXTEND":
-        return f"Building on that idea: {idea}"
-    elif mode == "CHALLENGE":
-        return f"An alternative perspective: {idea}"
-    elif mode == "PROBE":
-        return f"Here's an interesting angle: {idea}"
-    return idea
+    if max_sim >= 0.60:
+        semantic_mode = "EXTEND"
+    elif max_sim <= 0.25:
+        semantic_mode = "PROBE"
+    else:
+        semantic_mode = "CHALLENGE"
+
+    stance_signal = "neutral"
+    if stance_history and semantic_mode in ("EXTEND", "CHALLENGE"):
+        weighted_agree = 0.0
+        total_weight = 0.0
+        for record in stance_history:
+            age = current_turn - record.get("turn", 0)
+            w = math.exp(-0.693 * age / DECAY_HALF_LIFE)
+            w *= record.get("confidence", 0.5)
+            stance = record.get("stance", "neutral")
+            if stance == "agree":
+                weighted_agree += w
+            elif stance == "disagree":
+                weighted_agree -= w
+            total_weight += w
+
+        if total_weight > 0:
+            net = weighted_agree / total_weight
+            if net > 0.3:
+                stance_signal = "agree"
+                semantic_mode = "EXTEND"
+            elif net < -0.3:
+                stance_signal = "disagree"
+                semantic_mode = "CHALLENGE"
+            else:
+                stance_signal = "unstable"
+                semantic_mode = "PROBE"
+
+    final_mode = orchestrator_hint or semantic_mode
+
+    return {
+        "mode": final_mode,
+        "idea": new_idea,
+        "connection": best_idea,
+        "similarity_score": round(max_sim, 3),
+        "stance_signal": stance_signal
+    }
 
 
 async def bridge_idea(
     idea: str,
     source_user: str,
     target_user: str,
-    session_state: Dict[str, Any]
+    session_state: Dict[str, Any],
+    orchestrator_hint: Optional[str] = None,
+    current_turn: int = 0
 ) -> Dict[str, Any]:
     if not settings.toggle_bridging_engine:
-        return {"content": idea, "mode": "DIRECT"}
+        return {"mode": "LISTEN", "idea": idea, "connection": "", "similarity_score": 0.0, "stance_signal": "none"}
 
-    source_profile = session_state.get("users", {}).get(source_user, {})
     target_profile = session_state.get("users", {}).get(target_user, {})
-
-    source_stance_history = source_profile.get("stance_history", [])
-    target_stance_history = target_profile.get("stance_history", [])
-
-    source_stance = detect_stance(idea)
-    target_stance = compute_stance_decay(target_stance_history)
-
-    mode = determine_framing_mode(source_stance, "neutral")
-
-    formatted = format_bridged_message(idea, mode, source_user)
-
-    logger.info(f"Bridged idea from {source_user} to {target_user} in {mode} mode")
-
-    return {"content": formatted, "mode": mode}
-
-
-from cip.config import settings
+    result = compute_bridge(idea, target_profile, orchestrator_hint, current_turn)
+    logger.info(f"Bridged idea from {source_user} to {target_user}: mode={result['mode']}, sim={result['similarity_score']}, stance={result['stance_signal']}")
+    return result

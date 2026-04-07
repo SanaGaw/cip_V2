@@ -1,5 +1,5 @@
 from typing import TypedDict, List, Dict, Any, Optional
-from datetime import datetime
+from datetime import datetime, timezone
 
 
 class UserProfile(TypedDict):
@@ -40,7 +40,7 @@ class SessionState(TypedDict):
     stagnation_counter: int
     diversity_score: float
     disruption_level: int
-    idea_pool: List[IdeaCluster]
+    idea_pool: Dict[str, IdeaCluster]
     unique_dimensions: List[str]
     borderline_log: List[Dict[str, Any]]
     event_log: List[SessionEvent]
@@ -66,11 +66,11 @@ def create_empty_session_state(session_id: str, topic: str) -> SessionState:
         topic=topic,
         phase="divergence",
         target_mode="explore",
-        started_at=datetime.utcnow().isoformat(),
+        started_at=datetime.now(timezone.utc).isoformat(),
         stagnation_counter=0,
         diversity_score=0.0,
         disruption_level=1,
-        idea_pool=[],
+        idea_pool={},
         unique_dimensions=[],
         borderline_log=[],
         event_log=[],

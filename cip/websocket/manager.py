@@ -8,6 +8,7 @@ logger = logging.getLogger(__name__)
 class ConnectionManager:
     def __init__(self):
         self.active_connections: Dict[str, WebSocket] = {}
+        self.admin_connections: list = []
         self.disconnected_timestamps: Dict[str, float] = {}
 
     def connect(self, user_id: str, websocket: WebSocket):
@@ -45,6 +46,23 @@ class ConnectionManager:
         for user_id, websocket in self.active_connections.items():
             if user_id not in exclude:
                 await websocket.send_json(message)
+
+    def connect_admin(self, websocket: WebSocket):
+        self.admin_connections.append(websocket)
+
+    def disconnect_admin(self, websocket: WebSocket):
+        if websocket in self.admin_connections:
+            self.admin_connections.remove(websocket)
+
+    async def broadcast_admin(self, message: dict):
+        dead = []
+        for ws in self.admin_connections:
+            try:
+                await ws.send_json(message)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.disconnect_admin(ws)
 
 
 connection_manager = ConnectionManager()
