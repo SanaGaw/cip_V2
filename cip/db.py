@@ -1,6 +1,9 @@
-import aiosqlite
+import json
 import logging
+from datetime import datetime, timezone
 from typing import Optional
+
+import aiosqlite
 
 logger = logging.getLogger(__name__)
 
@@ -29,9 +32,7 @@ async def init_db():
 
 
 async def log_event(session_id: str, event_type: str, payload: dict):
-    from datetime import datetime
-    timestamp = datetime.utcnow().isoformat()
-    import json
+    timestamp = datetime.now(timezone.utc).isoformat()
     payload_json = json.dumps(payload)
 
     async with aiosqlite.connect(DB_PATH) as db:

@@ -65,4 +65,3 @@ class ConnectionManager:
             self.disconnect_admin(ws)
 
 
-connection_manager = ConnectionManager()

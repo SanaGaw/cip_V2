@@ -18,17 +18,15 @@ from cip.agents.bridging import bridge_idea
 from cip.agents.devil import inject_devil_idea
 from cip.agents.rapporteur import generate_live_status
 from cip.config import settings
+from cip.db import init_db
 from cip.session_state import create_empty_session_state, create_empty_user_profile
-from cip.websocket.manager import ConnectionManager
+import cip.state as app_state
 
 logging.basicConfig(
     level=getattr(logging, settings.LOG_LEVEL),
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 )
 logger = logging.getLogger(__name__)
-
-connection_manager = ConnectionManager()
-current_session: Optional[dict] = None
 
 RECONNECT_SLOTS: Dict[str, datetime] = {}
 RECONNECT_REPLAY: Dict[str, list] = {}
@@ -38,8 +36,6 @@ RAPPORTEUR_INTERVAL_SECONDS = 30
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global current_session
-
     missing_conv = not settings.ANTHROPIC_API_KEY and not settings.GOOGLE_AI_API_KEY
     missing_orch = not settings.OPENROUTER_API_KEY and not settings.GROQ_API_KEY
 
@@ -51,9 +47,11 @@ async def lifespan(app: FastAPI):
     if missing_orch:
         logger.warning("No Orchestrator LLM key configured — Orchestrator will use embedding-only fallback")
 
-    current_session = create_empty_session_state(str(uuid.uuid4()), "General Discussion")
-    current_session["started_at"] = datetime.now(timezone.utc).isoformat()
-    logger.info(f"CIP v1.4 started. Session: {current_session['session_id']}")
+    await init_db()
+
+    app_state.current_session = create_empty_session_state(str(uuid.uuid4()), "General Discussion")
+    app_state.current_session["started_at"] = datetime.now(timezone.utc).isoformat()
+    logger.info(f"CIP v1.4 started. Session: {app_state.current_session['session_id']}")
 
     rapporteur_task = asyncio.create_task(_rapporteur_background_loop())
 
@@ -67,10 +65,10 @@ async def _rapporteur_background_loop():
     while True:
         try:
             await asyncio.sleep(RAPPORTEUR_INTERVAL_SECONDS)
-            if current_session and current_session.get("users"):
-                status = await generate_live_status(current_session)
+            if app_state.current_session and app_state.current_session.get("users"):
+                status = await generate_live_status(app_state.current_session)
                 if status:
-                    await connection_manager.broadcast_admin({
+                    await app_state.connection_manager.broadcast_admin({
                         "type": "rapporteur_status",
                         "payload": status
                     })
@@ -88,11 +86,12 @@ templates = Jinja2Templates(directory="cip/templates")
 
 @app.get("/health")
 async def health_check():
+    s = app_state.current_session
     return {
         "status": "healthy",
-        "session_id": current_session["session_id"] if current_session else None,
-        "active_users": len(current_session.get("users", {})) if current_session else 0,
-        "diversity_score": current_session.get("diversity_score", 0.0) if current_session else 0.0
+        "session_id": s["session_id"] if s else None,
+        "active_users": len(s.get("users", {})) if s else 0,
+        "diversity_score": s.get("diversity_score", 0.0) if s else 0.0
     }
 
 
@@ -103,8 +102,8 @@ async def root():
 
 @app.get("/chat/{user_id}")
 async def chat_page(user_id: str, request: Request):
-    if user_id not in current_session["users"]:
-        current_session["users"][user_id] = create_empty_user_profile()
+    if user_id not in app_state.current_session["users"]:
+        app_state.current_session["users"][user_id] = create_empty_user_profile()
         logger.info(f"User {user_id} joined session")
     return templates.TemplateResponse("participant/chat.html", {"request": request, "user_id": user_id})
 
@@ -118,10 +117,10 @@ async def websocket_endpoint(websocket: WebSocket, user_id: str):
         (datetime.now(timezone.utc) - RECONNECT_SLOTS[user_id]).total_seconds() < RECONNECT_TIMEOUT_SECONDS
     )
 
-    if user_id not in current_session["users"]:
-        current_session["users"][user_id] = create_empty_user_profile()
+    if user_id not in app_state.current_session["users"]:
+        app_state.current_session["users"][user_id] = create_empty_user_profile()
 
-    connection_manager.connect(user_id, websocket)
+    app_state.connection_manager.connect(user_id, websocket)
     logger.info(f"WebSocket {'reconnected' if is_reconnect else 'connected'}: {user_id}")
 
     try:
@@ -141,11 +140,11 @@ async def websocket_endpoint(websocket: WebSocket, user_id: str):
 
     except WebSocketDisconnect:
         logger.info(f"WebSocket disconnected: {user_id} — slot reserved for {RECONNECT_TIMEOUT_SECONDS}s")
-        connection_manager.disconnect(user_id)
+        app_state.connection_manager.disconnect(user_id)
         RECONNECT_SLOTS[user_id] = datetime.now(timezone.utc)
     except Exception as e:
         logger.error(f"WebSocket error for {user_id}: {e}")
-        connection_manager.disconnect(user_id)
+        app_state.connection_manager.disconnect(user_id)
         RECONNECT_SLOTS[user_id] = datetime.now(timezone.utc)
 
 
@@ -165,18 +164,21 @@ async def _handle_message(user_id: str, data: dict, websocket: WebSocket):
 
     logger.info(f"Message from {user_id}: {content[:60]}")
 
-    profile_flags = current_session.get("users", {}).get(user_id, {})
+    profile_flags = app_state.current_session.get("users", {}).get(user_id, {})
 
-    extracted = await extract_from_message(user_id, content, current_session, profile_flags)
+    extracted = await extract_from_message(user_id, content, app_state.current_session, profile_flags)
 
     orch_result = None
     bridge_payload = None
     agent_mode = "LISTEN"
 
+    cs = app_state.current_session
+    cm = app_state.connection_manager
+
     if extracted and extracted.get("idea"):
         idea_text = extracted["idea"]
         try:
-            orch_result = await classify_idea(idea_text, user_id, current_session)
+            orch_result = await classify_idea(idea_text, user_id, cs)
         except Exception as e:
             logger.error(f"Classify idea failed: {e}")
 
@@ -185,20 +187,20 @@ async def _handle_message(user_id: str, data: dict, websocket: WebSocket):
             for target in circulate_to:
                 target_id = target.get("user_id")
                 framing_mode = target.get("framing_mode", "PROBE")
-                if target_id and target_id != user_id and target_id in connection_manager.active_connections:
+                if target_id and target_id != user_id and target_id in cm.active_connections:
                     try:
                         bridge = await bridge_idea(
                             idea=idea_text,
                             source_user=user_id,
                             target_user=target_id,
-                            session_state=current_session,
+                            session_state=cs,
                             orchestrator_hint=framing_mode,
-                            current_turn=len(current_session.get("event_log", []))
+                            current_turn=len(cs.get("event_log", []))
                         )
                         bridge_response = await process_message(
                             user_id=target_id,
                             content=f"[BRIDGE_DELIVERY] {idea_text}",
-                            session_state=current_session,
+                            session_state=cs,
                             agent_mode="BRIDGE",
                             bridge_payload={
                                 "mode": bridge["mode"],
@@ -207,7 +209,7 @@ async def _handle_message(user_id: str, data: dict, websocket: WebSocket):
                                 "pulse": ""
                             }
                         )
-                        target_ws = connection_manager.active_connections.get(target_id)
+                        target_ws = cm.active_connections.get(target_id)
                         if target_ws:
                             await target_ws.send_json({
                                 "type": "chat",
@@ -217,34 +219,34 @@ async def _handle_message(user_id: str, data: dict, websocket: WebSocket):
                     except Exception as e:
                         logger.error(f"Bridge delivery to {target_id} failed: {e}")
 
-            if await check_stagnation(current_session):
+            if await check_stagnation(cs):
                 logger.info("Stagnation detected — triggering Devil's Advocate")
                 try:
-                    devil_result = await inject_devil_idea(current_session)
+                    devil_result = await inject_devil_idea(cs)
                     if devil_result:
-                        current_session.setdefault("event_log", []).append({
+                        cs.setdefault("event_log", []).append({
                             "timestamp": datetime.now(timezone.utc).isoformat(),
                             "event_type": "devil_injection",
                             "payload": {"idea": devil_result["idea"][:100], "framework": devil_result.get("framework")}
                         })
-                        devil_orch = await classify_idea(devil_result["idea"], "SYSTEM", current_session)
+                        devil_orch = await classify_idea(devil_result["idea"], "SYSTEM", cs)
                         devil_circulate = devil_orch.get("circulate_to", [])
                         for target in devil_circulate[:2]:
                             target_id = target.get("user_id")
-                            if target_id and target_id in connection_manager.active_connections:
+                            if target_id and target_id in cm.active_connections:
                                 try:
                                     devil_bridge = await bridge_idea(
                                         idea=devil_result["idea"],
                                         source_user="SYSTEM",
                                         target_user=target_id,
-                                        session_state=current_session,
+                                        session_state=cs,
                                         orchestrator_hint=target.get("framing_mode", "PROBE"),
-                                        current_turn=len(current_session.get("event_log", []))
+                                        current_turn=len(cs.get("event_log", []))
                                     )
                                     devil_response = await process_message(
                                         user_id=target_id,
                                         content=f"[BRIDGE_DELIVERY] {devil_result['idea']}",
-                                        session_state=current_session,
+                                        session_state=cs,
                                         agent_mode="BRIDGE",
                                         bridge_payload={
                                             "mode": devil_bridge["mode"],
@@ -253,7 +255,7 @@ async def _handle_message(user_id: str, data: dict, websocket: WebSocket):
                                             "pulse": ""
                                         }
                                     )
-                                    target_ws = connection_manager.active_connections.get(target_id)
+                                    target_ws = cm.active_connections.get(target_id)
                                     if target_ws:
                                         await target_ws.send_json({
                                             "type": "chat",
@@ -268,7 +270,7 @@ async def _handle_message(user_id: str, data: dict, websocket: WebSocket):
     response = await process_message(
         user_id=user_id,
         content=content,
-        session_state=current_session,
+        session_state=cs,
         agent_mode=agent_mode,
         bridge_payload=bridge_payload
     )
@@ -284,7 +286,7 @@ async def _handle_message(user_id: str, data: dict, websocket: WebSocket):
     if len(RECONNECT_REPLAY[user_id]) > 10:
         RECONNECT_REPLAY[user_id] = RECONNECT_REPLAY[user_id][-10:]
 
-    current_session.setdefault("event_log", []).append({
+    cs.setdefault("event_log", []).append({
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "event_type": "message",
         "user_id": user_id,

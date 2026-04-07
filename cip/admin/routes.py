@@ -1,4 +1,6 @@
 import logging
+import uuid
+from datetime import datetime, timezone
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse
@@ -6,7 +8,7 @@ from pydantic import BaseModel
 
 from cip.admin.auth import verify_admin
 from cip.config import settings
-from cip.main import current_session, connection_manager
+import cip.state as app_state
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -32,16 +34,16 @@ async def admin_control(request: Request, _=Depends(verify_admin)):
 
 @router.get("/api/session")
 async def get_session(_=Depends(verify_admin)):
-    if not current_session:
+    if not app_state.current_session:
         raise HTTPException(status_code=404, detail="No active session")
-    return current_session
+    return app_state.current_session
 
 
 @router.get("/api/users")
 async def get_users(_=Depends(verify_admin)):
     return {
-        "active": connection_manager.get_active_users(),
-        "profiles": current_session.get("users", {}) if current_session else {}
+        "active": app_state.connection_manager.get_active_users(),
+        "profiles": app_state.current_session.get("users", {}) if app_state.current_session else {}
     }
 
 
@@ -108,24 +110,49 @@ async def toggle_agent(toggle_name: str, _=Depends(verify_admin)):
 async def inject_prompt(req: InjectPromptRequest, _=Depends(verify_admin)):
     if req.mode not in ["DEEPEN", "PHASE_SHIFT", "REFRAME"]:
         raise HTTPException(status_code=400, detail="Invalid mode")
+
+    from cip.agents.conversation import process_message
+    cs = app_state.current_session
+    cm = app_state.connection_manager
+    if not cs:
+        raise HTTPException(status_code=404, detail="No active session")
+
     logger.info(f"Admin prompt injection: {req.mode} - {req.payload}")
-    return {"status": "ok", "mode": req.mode}
+    cs.setdefault("event_log", []).append({
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "event_type": "admin_inject",
+        "payload": {"mode": req.mode, "content": req.payload[:200]}
+    })
+
+    for uid, ws in list(cm.active_connections.items()):
+        try:
+            response = await process_message(
+                user_id=uid,
+                content=f"[ADMIN_INJECT:{req.mode}] {req.payload}",
+                session_state=cs,
+                agent_mode="PULSE",
+                bridge_payload={"pulse": req.payload, "mode": "NONE", "idea": "", "connection": ""}
+            )
+            await ws.send_json({"type": "chat", "content": response["content"], "agent_mode": "PULSE"})
+        except Exception as e:
+            logger.error(f"Inject delivery to {uid} failed: {e}")
+
+    return {"status": "ok", "mode": req.mode, "delivered_to": list(cm.active_connections.keys())}
 
 
 @router.post("/api/session/start")
 async def start_session(topic: str, _=Depends(verify_admin)):
-    import uuid
     from cip.session_state import create_empty_session_state
-    global current_session
-    current_session = create_empty_session_state(str(uuid.uuid4()), topic)
+    app_state.current_session = create_empty_session_state(str(uuid.uuid4()), topic)
+    app_state.current_session["started_at"] = datetime.now(timezone.utc).isoformat()
     logger.info(f"Session started: {topic}")
-    return {"status": "ok", "session_id": current_session["session_id"], "topic": topic}
+    return {"status": "ok", "session_id": app_state.current_session["session_id"], "topic": topic}
 
 
 @router.post("/api/session/pause")
 async def pause_session(_=Depends(verify_admin)):
-    if current_session:
-        current_session["phase"] = "paused"
+    if app_state.current_session:
+        app_state.current_session["phase"] = "paused"
         logger.info("Session paused")
         return {"status": "ok"}
     raise HTTPException(status_code=404, detail="No active session")
@@ -133,8 +160,8 @@ async def pause_session(_=Depends(verify_admin)):
 
 @router.post("/api/session/resume")
 async def resume_session(_=Depends(verify_admin)):
-    if current_session:
-        current_session["phase"] = "divergence"
+    if app_state.current_session:
+        app_state.current_session["phase"] = "divergence"
         logger.info("Session resumed")
         return {"status": "ok"}
     raise HTTPException(status_code=404, detail="No active session")
@@ -142,19 +169,18 @@ async def resume_session(_=Depends(verify_admin)):
 
 @router.post("/api/session/reset")
 async def reset_session(_=Depends(verify_admin)):
-    import uuid
     from cip.session_state import create_empty_session_state
-    global current_session
-    current_session = create_empty_session_state(str(uuid.uuid4()), "General Discussion")
-    connection_manager.active_connections.clear()
+    app_state.current_session = create_empty_session_state(str(uuid.uuid4()), "General Discussion")
+    app_state.current_session["started_at"] = datetime.now(timezone.utc).isoformat()
+    app_state.connection_manager.active_connections.clear()
     logger.info("Session reset")
     return {"status": "ok"}
 
 
 @router.post("/api/session/phase")
 async def set_phase(phase: str, _=Depends(verify_admin)):
-    if current_session and phase in ["divergence", "exploration", "evaluation", "mapping"]:
-        current_session["phase"] = phase
+    if app_state.current_session and phase in ["divergence", "exploration", "evaluation", "mapping"]:
+        app_state.current_session["phase"] = phase
         logger.info(f"Phase set to: {phase}")
         return {"status": "ok", "phase": phase}
     raise HTTPException(status_code=400, detail="Invalid phase")
@@ -162,8 +188,8 @@ async def set_phase(phase: str, _=Depends(verify_admin)):
 
 @router.post("/api/session/target_mode")
 async def set_target_mode(mode: str, _=Depends(verify_admin)):
-    if current_session and mode in ["explore", "clarify_tensions", "prioritize"]:
-        current_session["target_mode"] = mode
+    if app_state.current_session and mode in ["explore", "clarify_tensions", "prioritize"]:
+        app_state.current_session["target_mode"] = mode
         logger.info(f"Target mode set to: {mode}")
         return {"status": "ok", "target_mode": mode}
     raise HTTPException(status_code=400, detail="Invalid target_mode")
@@ -171,31 +197,69 @@ async def set_target_mode(mode: str, _=Depends(verify_admin)):
 
 @router.get("/api/logs")
 async def get_logs(log_type: Optional[str] = None, _=Depends(verify_admin)):
-    if not current_session:
+    cs = app_state.current_session
+    if not cs:
         return {"logs": []}
-
     if log_type == "event_log":
-        return {"logs": current_session.get("event_log", [])}
+        return {"logs": cs.get("event_log", [])}
     elif log_type == "borderline_log":
-        return {"logs": current_session.get("borderline_log", [])}
+        return {"logs": cs.get("borderline_log", [])}
     elif log_type == "users":
-        return {"logs": current_session.get("users", {})}
-
-    return {"logs": current_session.get("event_log", [])}
+        return {"logs": cs.get("users", {})}
+    return {"logs": cs.get("event_log", [])}
 
 
 @router.post("/api/devil/trigger")
 async def trigger_devil(_=Depends(verify_admin)):
-    if current_session:
-        logger.info("Devil manually triggered")
-        return {"status": "ok"}
-    raise HTTPException(status_code=404, detail="No active session")
+    from cip.agents.devil import inject_devil_idea
+    from cip.agents.orchestrator import classify_idea
+    from cip.agents.bridging import bridge_idea
+    from cip.agents.conversation import process_message
+    cs = app_state.current_session
+    cm = app_state.connection_manager
+    if not cs:
+        raise HTTPException(status_code=404, detail="No active session")
+
+    devil_result = await inject_devil_idea(cs)
+    if not devil_result:
+        return {"status": "skipped", "reason": "No idea generated or toggle off"}
+
+    cs.setdefault("event_log", []).append({
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "event_type": "devil_injection_manual",
+        "payload": {"idea": devil_result["idea"][:100], "framework": devil_result.get("framework")}
+    })
+    devil_orch = await classify_idea(devil_result["idea"], "SYSTEM", cs)
+    delivered = []
+    for target in devil_orch.get("circulate_to", [])[:2]:
+        target_id = target.get("user_id")
+        if target_id and target_id in cm.active_connections:
+            try:
+                devil_bridge = await bridge_idea(
+                    idea=devil_result["idea"], source_user="SYSTEM", target_user=target_id,
+                    session_state=cs, orchestrator_hint=target.get("framing_mode", "PROBE"),
+                    current_turn=len(cs.get("event_log", []))
+                )
+                resp = await process_message(
+                    user_id=target_id,
+                    content=f"[BRIDGE_DELIVERY] {devil_result['idea']}",
+                    session_state=cs, agent_mode="BRIDGE",
+                    bridge_payload={"mode": devil_bridge["mode"], "idea": devil_result["idea"],
+                                    "connection": devil_bridge["connection"], "pulse": ""}
+                )
+                await cm.active_connections[target_id].send_json(
+                    {"type": "chat", "content": resp["content"], "agent_mode": "BRIDGE"}
+                )
+                delivered.append(target_id)
+            except Exception as e:
+                logger.error(f"Manual devil delivery to {target_id} failed: {e}")
+    return {"status": "ok", "framework": devil_result.get("framework"), "delivered_to": delivered}
 
 
 @router.post("/api/disruption/bump")
 async def bump_disruption(_=Depends(verify_admin)):
-    if current_session:
-        current_session["disruption_level"] = min(3, current_session["disruption_level"] + 1)
-        logger.info(f"Disruption level: {current_session['disruption_level']}")
-        return {"status": "ok", "level": current_session["disruption_level"]}
+    if app_state.current_session:
+        app_state.current_session["disruption_level"] = min(3, app_state.current_session["disruption_level"] + 1)
+        logger.info(f"Disruption level: {app_state.current_session['disruption_level']}")
+        return {"status": "ok", "level": app_state.current_session["disruption_level"]}
     raise HTTPException(status_code=404, detail="No active session")
