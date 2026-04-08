@@ -1,11 +1,16 @@
 import asyncio
+import importlib.metadata as importlib_metadata
 import logging
+import platform
 import sys
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from typing import Dict, Optional
 
+import jinja2
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -22,10 +27,80 @@ from cip.db import init_db
 from cip.session_state import create_empty_session_state, create_empty_user_profile
 import cip.state as app_state
 
-logging.basicConfig(
-    level=getattr(logging, settings.LOG_LEVEL),
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-)
+def _setup_logging() -> None:
+    log_dir = Path(settings.LOG_DIR)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / settings.LOG_FILE
+
+    formatter = logging.Formatter(
+        "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+    )
+
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setLevel(getattr(logging, settings.LOG_LEVEL, logging.INFO))
+    console_handler.setFormatter(formatter)
+
+    file_handler = RotatingFileHandler(
+        filename=str(log_file),
+        maxBytes=settings.LOG_MAX_BYTES,
+        backupCount=settings.LOG_BACKUP_COUNT,
+        encoding="utf-8",
+    )
+    file_handler.setLevel(logging.DEBUG)
+    file_handler.setFormatter(formatter)
+
+    root_logger = logging.getLogger()
+    root_logger.setLevel(logging.DEBUG)
+    root_logger.handlers.clear()
+    root_logger.addHandler(console_handler)
+    root_logger.addHandler(file_handler)
+
+
+def _log_environment_details() -> None:
+    packages = [
+        "fastapi",
+        "starlette",
+        "uvicorn",
+        "jinja2",
+        "pydantic",
+        "pydantic-settings",
+        "python-dotenv",
+        "spacy",
+        "sentence-transformers",
+        "scikit-learn",
+        "numpy",
+        "torch",
+        "httpx",
+        "websockets",
+        "aiosqlite",
+        "anthropic",
+    ]
+
+    versions = {}
+    for pkg in packages:
+        try:
+            versions[pkg] = importlib_metadata.version(pkg)
+        except importlib_metadata.PackageNotFoundError:
+            versions[pkg] = "not installed"
+
+    log_dir = Path(settings.LOG_DIR)
+    log_file = log_dir / settings.LOG_FILE
+    logger = logging.getLogger(__name__)
+    logger.info("Environment: Python %s on %s", platform.python_version(), platform.platform())
+    logger.info("Log file: %s", str(log_file))
+    logger.info(
+        "API key availability: ANTHROPIC=%s, GOOGLE=%s, GROQ=%s, OPENROUTER=%s",
+        bool(settings.ANTHROPIC_API_KEY),
+        bool(settings.GOOGLE_AI_API_KEY),
+        bool(settings.GROQ_API_KEY),
+        bool(settings.OPENROUTER_API_KEY),
+    )
+    logger.info("Configured settings: MAX_USERS=%s, DEV_MODE=%s, LOG_LEVEL=%s", settings.MAX_USERS, settings.DEV_MODE, settings.LOG_LEVEL)
+    for pkg, version in versions.items():
+        logger.info("%s version: %s", pkg, version)
+
+
+_setup_logging()
 logger = logging.getLogger(__name__)
 
 RECONNECT_SLOTS: Dict[str, datetime] = {}
@@ -47,6 +122,7 @@ async def lifespan(app: FastAPI):
     if missing_orch:
         logger.warning("No Orchestrator LLM key configured — Orchestrator will use embedding-only fallback")
 
+    _log_environment_details()
     await init_db()
 
     app_state.current_session = create_empty_session_state(str(uuid.uuid4()), "General Discussion")
@@ -81,7 +157,12 @@ async def _rapporteur_background_loop():
 app = FastAPI(title="CIP v1.4", lifespan=lifespan)
 app.include_router(admin_router)
 
-templates = Jinja2Templates(directory="cip/templates")
+template_env = jinja2.Environment(
+    loader=jinja2.FileSystemLoader("cip/templates"),
+    autoescape=jinja2.select_autoescape(),
+    cache_size=0,
+)
+templates = Jinja2Templates(env=template_env)
 
 
 @app.get("/health")
@@ -105,7 +186,7 @@ async def chat_page(user_id: str, request: Request):
     if user_id not in app_state.current_session["users"]:
         app_state.current_session["users"][user_id] = create_empty_user_profile()
         logger.info(f"User {user_id} joined session")
-    return templates.TemplateResponse("participant/chat.html", {"request": request, "user_id": user_id})
+    return templates.TemplateResponse(request, "participant/chat.html", {"user_id": user_id})
 
 
 @app.websocket("/ws/{user_id}")

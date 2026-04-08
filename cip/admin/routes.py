@@ -13,7 +13,7 @@ import cip.state as app_state
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/admin", tags=["admin"])
 
-templates_dir = "cip/admin/templates"
+templates_dir = "cip/templates/admin"
 
 
 class InjectPromptRequest(BaseModel):

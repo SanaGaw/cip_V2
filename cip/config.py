@@ -13,6 +13,10 @@ class Settings(BaseSettings):
     ADMIN_PASSWORD: str = "cip-pilot-2024"
     PORT: int = 8000
     LOG_LEVEL: str = "INFO"
+    LOG_DIR: str = "logs"
+    LOG_FILE: str = "cip.log"
+    LOG_MAX_BYTES: int = 50000000
+    LOG_BACKUP_COUNT: int = 5
 
     similarity_threshold_high: float = 0.85
     similarity_threshold_low: float = 0.65
