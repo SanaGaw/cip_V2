@@ -1,5 +1,5 @@
 from pydantic_settings import BaseSettings
-from typing import Optional
+from typing import Optional, Dict, List
 
 
 class Settings(BaseSettings):
@@ -46,6 +46,20 @@ class Settings(BaseSettings):
     toggle_reaction_capture: bool = True
     toggle_idea_extraction: bool = True
     toggle_rapporteur_live: bool = True
+    rapporteur_live_use_llm: bool = False
+    LLM_CACHE_ENABLED: bool = True
+    LLM_CACHE_TTL_SECONDS: int = 3600
+    PROVIDER_CHAINS: Dict[str, List[str]] = {
+        "conversation": ["groq", "openrouter", "gemini"],
+        "extraction": ["groq", "gemini", "openrouter"],
+        "summary": ["gemini", "groq", "openrouter"],
+        "report": ["openrouter", "gemini", "groq"],
+    }
+    PROVIDER_MODELS: Dict[str, str] = {
+        "groq": "llama-3.3-70b-versatile",
+        "gemini": "gemini-2.0-flash",
+        "openrouter": "deepseek/deepseek-chat",
+    }
 
     class Config:
         env_file = ".env"

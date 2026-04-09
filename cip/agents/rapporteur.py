@@ -4,7 +4,7 @@ import re
 from datetime import datetime, timezone
 from typing import Dict, Any, Optional
 from cip.config import settings
-from cip.llm_clients import call_rapporteur
+from cip.llm_clients import call_llm_with_fallback
 
 logger = logging.getLogger(__name__)
 
@@ -142,6 +142,26 @@ async def generate_live_status(session_state: Dict[str, Any]) -> Dict[str, Any]:
     if not settings.toggle_rapporteur_live:
         return {}
 
+    if not settings.rapporteur_live_use_llm:
+        pool = session_state.get("idea_pool", {})
+        if isinstance(pool, list):
+            pool = {c["cluster_id"]: c for c in pool}
+
+        phase = session_state.get("phase", "divergence")
+        stagnation = session_state.get("stagnation_counter", 0)
+        minority = [cid for cid, c in pool.items() if c.get("circulation_count", 0) < 2]
+
+        return {
+            "phase": phase,
+            "diversity_score": session_state.get("diversity_score", 0.0),
+            "stagnation_level": _compute_stagnation_level(stagnation, phase),
+            "active_dimensions": session_state.get("unique_dimensions", []),
+            "alert": f"Stagnation at {stagnation}" if _compute_stagnation_level(stagnation, phase) == "high" else None,
+            "minority_clusters": minority,
+            "engagement_summary": _get_engagement_counts(session_state),
+            "next_action_hint": None
+        }
+
     pool = session_state.get("idea_pool", {})
     if isinstance(pool, list):
         pool = {c["cluster_id"]: c for c in pool}
@@ -188,10 +208,9 @@ async def generate_live_status(session_state: Dict[str, Any]) -> Dict[str, Any]:
     }
 
     try:
-        raw = await call_rapporteur(
-            messages=[{"role": "user", "content": prompt}],
-            system=RAP_LIVE_SYSTEM_PROMPT.split("\n")[0],
-            max_tokens=600,
+        raw = await call_llm_with_fallback(
+            prompt,
+            task_type="summary",
             temperature=0.2
         )
         import re
@@ -244,10 +263,9 @@ async def generate_report(session_state: Dict[str, Any]) -> str:
     )
 
     try:
-        report = await call_rapporteur(
-            messages=[{"role": "user", "content": prompt}],
-            system=RAP_REPORT_SYSTEM_PROMPT.split("\n")[0],
-            max_tokens=settings.max_tokens_rap,
+        report = await call_llm_with_fallback(
+            prompt,
+            task_type="report",
             temperature=settings.temp_rap
         )
         return report

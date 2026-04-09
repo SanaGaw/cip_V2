@@ -27,6 +27,16 @@ async def init_db():
         await db.execute("""
             CREATE INDEX IF NOT EXISTS idx_timestamp ON events(timestamp)
         """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS llm_cache (
+                prompt_hash TEXT PRIMARY KEY,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                response TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                hit_count INTEGER NOT NULL DEFAULT 0
+            )
+        """)
         await db.commit()
     logger.info(f"Database initialized: {DB_PATH}")
 
@@ -52,3 +62,47 @@ async def get_events(session_id: str, limit: int = 100) -> list:
         ) as cursor:
             rows = await cursor.fetchall()
             return [dict(row) for row in rows]
+
+
+async def get_cached_llm_response(prompt_hash: str, ttl_seconds: int) -> Optional[dict]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT * FROM llm_cache WHERE prompt_hash = ?",
+            (prompt_hash,)
+        ) as cursor:
+            row = await cursor.fetchone()
+            if not row:
+                return None
+            record = dict(row)
+            try:
+                created_at = datetime.fromisoformat(record["created_at"])
+            except ValueError:
+                return None
+
+            if (datetime.now(timezone.utc) - created_at).total_seconds() > ttl_seconds:
+                return None
+            return record
+
+
+async def save_llm_cache(prompt_hash: str, provider: str, model: str, response: str):
+    created_at = datetime.now(timezone.utc).isoformat()
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            INSERT OR REPLACE INTO llm_cache
+                (prompt_hash, provider, model, response, created_at, hit_count)
+            VALUES (?, ?, ?, ?, ?, 0)
+            """,
+            (prompt_hash, provider, model, response, created_at)
+        )
+        await db.commit()
+
+
+async def increment_llm_cache_hit(prompt_hash: str):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE llm_cache SET hit_count = hit_count + 1 WHERE prompt_hash = ?",
+            (prompt_hash,)
+        )
+        await db.commit()

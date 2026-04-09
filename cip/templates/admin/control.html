@@ -129,6 +129,7 @@
 
             <div class="card">
                 <h3>Active Users</h3>
+                <button class="btn btn-primary" style="margin-bottom:12px;" onclick="addUser()">Add User</button>
                 <div class="user-list" id="userList">
                     <div style="color: #666;">No active users</div>
                 </div>
@@ -183,10 +184,13 @@
             try {
                 const data = await apiCall('/admin/api/users');
                 const userList = document.getElementById('userList');
-                document.getElementById('userCount').textContent = data.active?.length || 0;
-                if (data.active?.length) {
-                    userList.innerHTML = data.active.map(u =>
-                        `<div class="user-item"><span class="user-id">${u}</span><span class="user-status">Active</span></div>`
+                const profiles = data.profiles || {};
+                const active = new Set(data.active || []);
+                const ids = Object.keys(profiles).sort();
+                document.getElementById('userCount').textContent = ids.length;
+                if (ids.length) {
+                    userList.innerHTML = ids.map(u =>
+                        `<div class="user-item"><span class="user-id">${u}</span><span class="user-status">${active.has(u) ? 'Active' : 'Idle'}</span></div>`
                     ).join('');
                 } else {
                     userList.innerHTML = '<div style="color: #666;">No active users</div>';
@@ -258,6 +262,26 @@
         async function resetSession() { if (confirm('Reset session?')) { await apiCall('/admin/api/session/reset', { method: 'POST' }); refreshAll(); } }
 
         async function setPhase(phase) { await apiCall('/admin/api/session/phase', { method: 'POST', body: JSON.stringify(phase) }); refreshAll(); }
+
+        async function addUser() {
+            const userId = prompt('Enter new user id (leave blank for auto-generated):', '');
+            if (userId === null) {
+                return;
+            }
+
+            try {
+                const payload = { user_id: userId.trim() || undefined };
+                const result = await apiCall('/admin/api/users', {
+                    method: 'POST',
+                    body: JSON.stringify(payload)
+                });
+                alert(`User created: ${result.user_id}`);
+                loadUsers();
+            } catch (e) {
+                console.error(e);
+                alert('Unable to create user');
+            }
+        }
         async function setTargetMode(mode) { await apiCall('/admin/api/session/target_mode', { method: 'POST', body: JSON.stringify(mode) }); refreshAll(); }
         async function triggerDevil() { await apiCall('/admin/api/devil/trigger', { method: 'POST' }); }
         async function bumpDisruption() { await apiCall('/admin/api/disruption/bump', { method: 'POST' }); refreshAll(); }
