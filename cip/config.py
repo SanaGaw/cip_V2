@@ -1,5 +1,5 @@
 from pydantic_settings import BaseSettings
-from typing import Optional
+from typing import Optional, Dict, List
 
 
 class Settings(BaseSettings):
@@ -13,6 +13,10 @@ class Settings(BaseSettings):
     ADMIN_PASSWORD: str = "cip-pilot-2024"
     PORT: int = 8000
     LOG_LEVEL: str = "INFO"
+    LOG_DIR: str = "logs"
+    LOG_FILE: str = "cip.log"
+    LOG_MAX_BYTES: int = 50000000
+    LOG_BACKUP_COUNT: int = 5
 
     similarity_threshold_high: float = 0.85
     similarity_threshold_low: float = 0.65
@@ -42,6 +46,20 @@ class Settings(BaseSettings):
     toggle_reaction_capture: bool = True
     toggle_idea_extraction: bool = True
     toggle_rapporteur_live: bool = True
+    rapporteur_live_use_llm: bool = False
+    LLM_CACHE_ENABLED: bool = True
+    LLM_CACHE_TTL_SECONDS: int = 3600
+    PROVIDER_CHAINS: Dict[str, List[str]] = {
+        "conversation": ["groq", "openrouter", "gemini"],
+        "extraction": ["groq", "gemini", "openrouter"],
+        "summary": ["gemini", "groq", "openrouter"],
+        "report": ["openrouter", "gemini", "groq"],
+    }
+    PROVIDER_MODELS: Dict[str, str] = {
+        "groq": "llama-3.3-70b-versatile",
+        "gemini": "gemini-2.0-flash",
+        "openrouter": "deepseek/deepseek-chat",
+    }
 
     class Config:
         env_file = ".env"

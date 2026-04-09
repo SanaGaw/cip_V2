@@ -3,7 +3,7 @@ import re
 import json
 from typing import Dict, Any, Optional
 from cip.config import settings
-from cip.llm_clients import call_conv_agent
+from cip.llm_clients import call_llm_with_fallback
 
 logger = logging.getLogger(__name__)
 
@@ -138,10 +138,10 @@ async def process_message(
     conv_messages.append({"role": "user", "content": content})
 
     try:
-        response_text = await call_conv_agent(
-            messages=conv_messages,
-            system=system_prompt,
-            max_tokens=settings.max_tokens_conv,
+        prompt = f"{system_prompt}\n\nUSER: {content}"
+        response_text = await call_llm_with_fallback(
+            prompt,
+            task_type="conversation",
             temperature=settings.temp_conv
         )
     except Exception as e:

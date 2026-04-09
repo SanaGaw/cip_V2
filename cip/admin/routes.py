@@ -9,11 +9,12 @@ from pydantic import BaseModel
 from cip.admin.auth import verify_admin
 from cip.config import settings
 import cip.state as app_state
+from cip.session_state import create_empty_user_profile
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/admin", tags=["admin"])
 
-templates_dir = "cip/admin/templates"
+templates_dir = "cip/templates/admin"
 
 
 class InjectPromptRequest(BaseModel):
@@ -24,6 +25,10 @@ class InjectPromptRequest(BaseModel):
 class ParameterUpdate(BaseModel):
     key: str
     value: float | int | bool
+
+
+class NewUserRequest(BaseModel):
+    user_id: Optional[str] = None
 
 
 @router.get("/control", response_class=HTMLResponse)
@@ -45,6 +50,23 @@ async def get_users(_=Depends(verify_admin)):
         "active": app_state.connection_manager.get_active_users(),
         "profiles": app_state.current_session.get("users", {}) if app_state.current_session else {}
     }
+
+
+@router.post("/api/users")
+async def add_user(req: NewUserRequest, _=Depends(verify_admin)):
+    if not app_state.current_session:
+        raise HTTPException(status_code=404, detail="No active session")
+
+    user_id = req.user_id.strip() if req.user_id else ""
+    if not user_id:
+        user_id = f"user_{uuid.uuid4().hex[:8]}"
+
+    if user_id in app_state.current_session["users"]:
+        raise HTTPException(status_code=400, detail=f"User {user_id} already exists")
+
+    app_state.current_session["users"][user_id] = create_empty_user_profile()
+    logger.info(f"Admin created new user profile: {user_id}")
+    return {"status": "ok", "user_id": user_id}
 
 
 @router.get("/api/params")
