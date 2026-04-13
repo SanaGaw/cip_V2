@@ -8,6 +8,9 @@ from pydantic import BaseModel
 
 from cip.admin.auth import verify_admin
 from cip.config import settings
+from cip.tier_map import DEFAULT_TIER_MAP
+from cip.llm_clients import get_tier_telemetry
+from cip.llm_clients import reset_tier_session_usage
 import cip.state as app_state
 from cip.session_state import create_empty_user_profile
 
@@ -29,6 +32,11 @@ class ParameterUpdate(BaseModel):
 
 class NewUserRequest(BaseModel):
     user_id: Optional[str] = None
+
+
+class TierOverrideRequest(BaseModel):
+    task_id: str
+    tier: str
 
 
 @router.get("/control", response_class=HTMLResponse)
@@ -167,6 +175,7 @@ async def start_session(topic: str, _=Depends(verify_admin)):
     from cip.session_state import create_empty_session_state
     app_state.current_session = create_empty_session_state(str(uuid.uuid4()), topic)
     app_state.current_session["started_at"] = datetime.now(timezone.utc).isoformat()
+    reset_tier_session_usage()
     logger.info(f"Session started: {topic}")
     return {"status": "ok", "session_id": app_state.current_session["session_id"], "topic": topic}
 
@@ -195,6 +204,7 @@ async def reset_session(_=Depends(verify_admin)):
     app_state.current_session = create_empty_session_state(str(uuid.uuid4()), "General Discussion")
     app_state.current_session["started_at"] = datetime.now(timezone.utc).isoformat()
     app_state.connection_manager.active_connections.clear()
+    reset_tier_session_usage()
     logger.info("Session reset")
     return {"status": "ok"}
 
@@ -285,3 +295,28 @@ async def bump_disruption(_=Depends(verify_admin)):
         logger.info(f"Disruption level: {app_state.current_session['disruption_level']}")
         return {"status": "ok", "level": app_state.current_session["disruption_level"]}
     raise HTTPException(status_code=404, detail="No active session")
+
+
+@router.get("/api/tier-router")
+async def get_tier_router_config(_=Depends(verify_admin)):
+    merged = {**DEFAULT_TIER_MAP, **settings.TIER_OVERRIDES}
+    return {
+        "defaults": DEFAULT_TIER_MAP,
+        "overrides": settings.TIER_OVERRIDES,
+        "effective": merged,
+        "telemetry": get_tier_telemetry(),
+        "proto_mode": settings.PROTO_MODE,
+        "max_t3_calls_per_session": settings.MAX_T3_CALLS_PER_SESSION,
+        "tier3_available": bool(settings.ANTHROPIC_API_KEY) or (bool(settings.OPENROUTER_API_KEY) and settings.OPENROUTER_HAS_PREMIUM),
+    }
+
+
+@router.post("/api/tier-router/override")
+async def set_tier_override(payload: TierOverrideRequest, _=Depends(verify_admin)):
+    task_id = payload.task_id
+    tier = payload.tier
+    if not task_id or tier not in {"T0", "T1", "T2", "T3"}:
+        raise HTTPException(status_code=400, detail="Expected task_id and tier in {T0,T1,T2,T3}")
+    settings.TIER_OVERRIDES[task_id] = tier
+    logger.info("Tier override set: %s -> %s", task_id, tier)
+    return {"status": "ok", "task_id": task_id, "tier": tier}

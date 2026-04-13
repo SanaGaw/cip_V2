@@ -24,6 +24,7 @@ from cip.agents.devil import inject_devil_idea
 from cip.agents.rapporteur import generate_live_status
 from cip.config import settings
 from cip.db import init_db
+from cip.llm_clients import reset_tier_session_usage
 from cip.session_state import create_empty_session_state, create_empty_user_profile
 import cip.state as app_state
 
@@ -124,6 +125,7 @@ async def lifespan(app: FastAPI):
 
     _log_environment_details()
     await init_db()
+    reset_tier_session_usage()
 
     app_state.current_session = create_empty_session_state(str(uuid.uuid4()), "General Discussion")
     app_state.current_session["started_at"] = datetime.now(timezone.utc).isoformat()

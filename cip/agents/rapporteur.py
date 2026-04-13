@@ -1,10 +1,11 @@
 import json
 import logging
 import re
+import asyncio
 from datetime import datetime, timezone
 from typing import Dict, Any, Optional
 from cip.config import settings
-from cip.llm_clients import call_llm_with_fallback
+from cip.llm_clients import call_rapporteur
 
 logger = logging.getLogger(__name__)
 
@@ -208,10 +209,12 @@ async def generate_live_status(session_state: Dict[str, Any]) -> Dict[str, Any]:
     }
 
     try:
-        raw = await call_llm_with_fallback(
-            prompt,
-            task_type="summary",
-            temperature=0.2
+        raw = await call_rapporteur(
+            messages=[{"role": "user", "content": prompt}],
+            system=RAP_LIVE_SYSTEM_PROMPT,
+            max_tokens=500,
+            temperature=0.2,
+            task_id="rapporteur.phase",
         )
         import re
         json_match = re.search(r'\{.*\}', raw, re.DOTALL)
@@ -248,7 +251,7 @@ async def generate_report(session_state: Dict[str, Any]) -> str:
         for uid, p in users.items()
     }
 
-    prompt = RAP_REPORT_SYSTEM_PROMPT.format(
+    base_prompt = RAP_REPORT_SYSTEM_PROMPT.format(
         SESSION_TOPIC=session_state.get("topic", "General Discussion"),
         SESSION_PHASE=phase,
         DURATION_MINUTES=duration,
@@ -263,10 +266,26 @@ async def generate_report(session_state: Dict[str, Any]) -> str:
     )
 
     try:
-        report = await call_llm_with_fallback(
-            prompt,
-            task_type="report",
-            temperature=settings.temp_rap
+        draft_sections = await asyncio.gather(*[
+            _draft_section(section, base_prompt)
+            for section in [
+                "executive_summary",
+                "idea_landscape",
+                "dominant_positions",
+                "minority_positions",
+                "pluralism_analysis",
+                "engagement_analysis",
+                "process_alerts",
+                "recommendations",
+            ]
+        ])
+        polish_payload = json.dumps({"drafts": draft_sections, "context_prompt": base_prompt})
+        report = await call_rapporteur(
+            messages=[{"role": "user", "content": polish_payload}],
+            system="You are polishing draft session report sections into one coherent final report with the exact 8 required headings.",
+            max_tokens=settings.max_tokens_rap,
+            temperature=settings.temp_rap,
+            task_id="rapporteur.report",
         )
         return report
     except Exception as e:
@@ -289,3 +308,13 @@ def _fallback_report(session_state: Dict[str, Any], pool: Dict, minority_count: 
     ]
     return "\n".join(lines)
 
+
+async def _draft_section(section_name: str, context_prompt: str) -> str:
+    prompt = f"Draft only section '{section_name}' from this report context.\n\n{context_prompt}"
+    return await call_rapporteur(
+        messages=[{"role": "user", "content": prompt}],
+        system="Generate a concise draft section grounded only in provided data.",
+        max_tokens=400,
+        temperature=0.2,
+        task_id="rapporteur.phase",
+    )

@@ -9,8 +9,10 @@ import httpx
 
 from cip.config import settings
 from cip.db import get_cached_llm_response, increment_llm_cache_hit, save_llm_cache
+from cip.tier_router import TierRouter
 
 logger = logging.getLogger(__name__)
+_tier_router: Optional[TierRouter] = None
 
 
 class LLMProviderError(Exception):
@@ -264,6 +266,56 @@ async def cached_llm_call(
     return response
 
 
+def get_tier_router() -> TierRouter:
+    global _tier_router
+    if _tier_router is None:
+        _tier_router = TierRouter(_invoke_provider_with_cache)
+    return _tier_router
+
+
+async def _invoke_provider_with_cache(
+    provider: str,
+    model: str,
+    prompt: str,
+    temperature: float,
+    max_tokens: int,
+    cacheable: bool,
+) -> Optional[str]:
+    return await cached_llm_call(
+        provider=provider,
+        model=model,
+        prompt=prompt,
+        temperature=temperature,
+        ttl_seconds=settings.LLM_CACHE_TTL_SECONDS,
+        cacheable=cacheable,
+        max_tokens=max_tokens,
+    )
+
+
+def reset_tier_session_usage() -> None:
+    get_tier_router().reset_session_usage()
+
+
+def get_tier_telemetry() -> Dict[str, Dict[str, Any]]:
+    return get_tier_router().get_telemetry()
+
+
+async def call_with_tier(
+    task_id: str,
+    prompt: str,
+    temperature: float,
+    max_tokens: int,
+    cacheable: bool = True,
+) -> Optional[str]:
+    return await get_tier_router().complete(
+        task_id=task_id,
+        prompt=prompt,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        cacheable=cacheable,
+    )
+
+
 async def call_llm_with_fallback(
     prompt: str,
     task_type: str = "conversation",
@@ -386,26 +438,32 @@ async def call_conv_agent(
     temperature: float = 0.7
 ) -> str:
     prompt = _messages_to_prompt_text(messages, include_system=True, system=system)
-    return await call_llm_with_fallback(
-        prompt,
-        task_type="conversation",
+    result = await call_with_tier(
+        task_id="conv.LISTEN",
+        prompt=prompt,
         temperature=temperature,
-        cacheable=True
+        max_tokens=max_tokens,
+        cacheable=True,
     )
+    if not result:
+        raise LLMProviderError("Conversation tier router returned no content")
+    return result
 
 
 async def call_orchestrator(
     messages: List[Dict[str, str]],
     max_tokens: int = 700,
-    temperature: float = 0.2
+    temperature: float = 0.2,
+    task_id: str = "orch.tension_check",
 ) -> Optional[str]:
     prompt = _messages_to_prompt_text(messages, include_system=False)
     try:
-        return await call_llm_with_fallback(
-            prompt,
-            task_type="extraction",
+        return await call_with_tier(
+            task_id=task_id,
+            prompt=prompt,
             temperature=temperature,
-            cacheable=True
+            max_tokens=max_tokens,
+            cacheable=True,
         )
     except LLMProviderError as e:
         logger.error(f"Orchestrator LLM fallback failed: {e}")
@@ -415,15 +473,17 @@ async def call_orchestrator(
 async def call_devil(
     messages: List[Dict[str, str]],
     max_tokens: int = 300,
-    temperature: float = 0.95
+    temperature: float = 0.95,
+    task_id: str = "devil.standard",
 ) -> Optional[str]:
     prompt = _messages_to_prompt_text(messages, include_system=False)
     try:
-        return await call_llm_with_fallback(
-            prompt,
-            task_type="conversation",
+        return await call_with_tier(
+            task_id=task_id,
+            prompt=prompt,
             temperature=temperature,
-            cacheable=False
+            max_tokens=max_tokens,
+            cacheable=False,
         )
     except LLMProviderError as e:
         logger.error(f"Devil LLM fallback failed: {e}")
@@ -434,29 +494,15 @@ async def call_rapporteur(
     messages: List[Dict[str, str]],
     system: str,
     max_tokens: int = 1800,
-    temperature: float = 0.3
+    temperature: float = 0.3,
+    task_id: str = "rapporteur.phase",
 ) -> str:
-    prompt = _messages_to_prompt_text(messages, include_system=False)
-    if settings.GOOGLE_AI_API_KEY:
-        return await cached_llm_call(
-            "gemini",
-            "gemini-2.0-flash",
-            prompt,
-            temperature,
-            ttl_seconds=settings.LLM_CACHE_TTL_SECONDS,
-            cacheable=True,
-            max_tokens=max_tokens
-        )
-    elif settings.ANTHROPIC_API_KEY:
-        return await cached_llm_call(
-            "anthropic",
-            "claude-haiku-3-5",
-            prompt,
-            temperature,
-            ttl_seconds=settings.LLM_CACHE_TTL_SECONDS,
-            cacheable=True,
-            max_tokens=max_tokens,
-            system=system
-        )
-    else:
-        return '{"status": "error", "alert": "Rapporteur unavailable"}'
+    prompt = f"{system}\n\n{_messages_to_prompt_text(messages, include_system=False)}"
+    response = await call_with_tier(
+        task_id=task_id,
+        prompt=prompt,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        cacheable=True,
+    )
+    return response or '{"status": "error", "alert": "Rapporteur unavailable"}'

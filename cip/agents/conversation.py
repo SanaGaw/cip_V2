@@ -3,7 +3,7 @@ import re
 import json
 from typing import Dict, Any, Optional
 from cip.config import settings
-from cip.llm_clients import call_llm_with_fallback
+from cip.llm_clients import call_with_tier
 
 logger = logging.getLogger(__name__)
 
@@ -139,11 +139,15 @@ async def process_message(
 
     try:
         prompt = f"{system_prompt}\n\nUSER: {content}"
-        response_text = await call_llm_with_fallback(
-            prompt,
-            task_type="conversation",
-            temperature=settings.temp_conv
+        response_text = await call_with_tier(
+            task_id=f"conv.{agent_mode}",
+            prompt=prompt,
+            temperature=settings.temp_conv,
+            max_tokens=settings.max_tokens_conv,
+            cacheable=True,
         )
+        if not response_text:
+            raise RuntimeError("Tier router returned no conversation response")
     except Exception as e:
         logger.error(f"Conv agent LLM call failed for {user_id}: {e}")
         response_text = get_fallback_response()

@@ -1,4 +1,5 @@
 from pydantic_settings import BaseSettings
+from pydantic import Field
 from typing import Optional, Dict, List
 
 
@@ -60,6 +61,10 @@ class Settings(BaseSettings):
         "gemini": "gemini-2.0-flash",
         "openrouter": "deepseek/deepseek-chat",
     }
+    TIER_OVERRIDES: Dict[str, str] = Field(default_factory=dict)
+    PROTO_MODE: bool = True
+    MAX_T3_CALLS_PER_SESSION: int = 3
+    OPENROUTER_HAS_PREMIUM: bool = False
 
     class Config:
         env_file = ".env"

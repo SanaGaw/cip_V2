@@ -131,18 +131,21 @@ async def classify_idea(idea: str, author_id: str, session_state: Dict[str, Any]
     )
 
     orch_result = None
-    try:
-        raw = await call_orchestrator(
-            messages=[{"role": "user", "content": orch_prompt}],
-            max_tokens=settings.max_tokens_orch,
-            temperature=settings.temp_orch
-        )
-        if raw:
-            json_match = __import__("re").search(r'\{.*\}', raw, __import__("re").DOTALL)
-            if json_match:
-                orch_result = json.loads(json_match.group())
-    except Exception as e:
-        logger.error(f"Orchestrator LLM call failed: {e}")
+    should_call_llm = band == "borderline"
+    if should_call_llm:
+        try:
+            raw = await call_orchestrator(
+                messages=[{"role": "user", "content": orch_prompt}],
+                max_tokens=settings.max_tokens_orch,
+                temperature=settings.temp_orch,
+                task_id="orch.tension_check",
+            )
+            if raw:
+                json_match = __import__("re").search(r'\{.*\}', raw, __import__("re").DOTALL)
+                if json_match:
+                    orch_result = json.loads(json_match.group())
+        except Exception as e:
+            logger.error(f"Orchestrator LLM call failed: {e}")
 
     if not orch_result:
         orch_result = {

@@ -107,11 +107,13 @@ async def generate_disruption(session_state: Dict[str, Any]) -> Optional[str]:
     )
 
     disruption = None
+    devil_task = "devil.stress_test" if session_state.get("phase") == "mapping" else "devil.standard"
     try:
         raw = await call_devil(
             messages=[{"role": "user", "content": prompt}],
             max_tokens=settings.max_tokens_devil,
-            temperature=settings.temp_devil
+            temperature=settings.temp_devil,
+            task_id=devil_task,
         )
         if raw:
             disruption = raw.strip()
